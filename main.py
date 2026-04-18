@@ -1,5 +1,7 @@
-import os
+import os, sys
 import argparse
+from typing import Union, List, Tuple
+
 from dotenv import load_dotenv
 from google import genai
 from google.genai import types
@@ -15,6 +17,8 @@ from functions.get_file_content import get_file_content
 from functions.run_python_file import run_python_file
 from functions.write_file import write_file
 
+MAX_PROMPT = 2
+
 load_dotenv()
 api_key = os.environ.get("GEMINI_API_KEY")
 
@@ -25,6 +29,7 @@ function_map = {
     "write_file": write_file
 }
 
+# MARK: Call Function
 def call_function(function_call, verbose=False):
 
     args = dict(function_call.args) if function_call.args else {}
@@ -68,7 +73,40 @@ def call_function(function_call, verbose=False):
         ],
     )
 
+# MARK: Call LLM
+def call_llm_with_function_call (client: genai.Client, 
+             messages: Union[types.ContentListUnion, types.ContentListUnionDict], 
+             config: types.GenerateContentConfig, 
+             model="gemini-2.5-flash", 
+             verbose=False) -> Tuple[types.GenerateContentResponse, List[types.Part]]:
+    
+    response = client.models.generate_content(
+        model=model,
+        contents=messages,
+        config=config
+    )
 
+    function_calls = response.function_calls
+    function_responses: List[types.Part] = []
+
+    if not function_calls:
+        return response, function_responses
+
+    for function_call in function_calls:
+
+        function_call_result = call_function(function_call, verbose=verbose)
+
+        if not function_call_result.parts[0].function_response:
+            raise Exception("Something went wrong lol")
+        
+        if verbose:
+            print(f"-> {function_call_result.parts[0].function_response.response}")
+            
+        function_responses.append(function_call_result.parts[0])
+
+    return response, function_responses
+
+# MARK: MAIN HERE
 def main():
     client = genai.Client(api_key=api_key)
 
@@ -83,11 +121,11 @@ def main():
 
     messages = [types.Content(
         role="user", parts=[types.Part(text=args.user_prompt)])]
+    
+    total_prompt_token = 0
+    total_candidate_prompt_token = 0
 
-    response = client.models.generate_content(
-        model=model,
-        contents=messages,
-        config=types.GenerateContentConfig(
+    config=types.GenerateContentConfig(
             tools=[
                 get_files_info_function,
                 get_file_content_function,
@@ -96,30 +134,39 @@ def main():
             ],
             system_instruction=system_prompt
         )
-    )
 
-    function_calls = response.function_calls
-    for function_call in function_calls:
+    for iteration in range(MAX_PROMPT):
+        response, current_function_responses = call_llm_with_function_call(client=client,
+                                                                          messages=messages,
+                                                                          config=config,
+                                                                          model=model,
+                                                                          verbose=args.verbose,)
         
-        function_call_result = call_function(function_call, verbose=args.verbose)
+        total_prompt_token += response.usage_metadata.prompt_token_count or 0
+        total_candidate_prompt_token += response.usage_metadata.candidates_token_count or 0
 
-        if not function_call_result.parts[0].function_response:
-            raise Exception("Something went wrong lol")
+        if response is None:
+            print(f"Something went wrong at iteration-{iteration}")
+            return
         
-        if args.verbose:
-            print(f"-> {function_call_result.parts[0].function_response.response}")
+        if not current_function_responses:
+            break
 
-    if response is None:
-        print("Something went wrong")
-        return
+        if iteration == MAX_PROMPT - 1 and not current_function_responses:
+            sys.exit(1)
+        
+        messages.append(types.Content(role="user", parts=current_function_responses))
+
+        for candidate in response.candidates:
+            messages.append(candidate.content)
 
     if args.verbose:
         print("User prompt: " + args.user_prompt)
-        print("Prompt tokens: " + str(response.usage_metadata.prompt_token_count))
+        print("Prompt tokens: " + str(total_prompt_token))
         print("Response tokens: " +
-              str(response.usage_metadata.candidates_token_count))
+              str(total_candidate_prompt_token))
 
-    print("Response:")
+    print("Final Response:")
     print(response.text)
 
 

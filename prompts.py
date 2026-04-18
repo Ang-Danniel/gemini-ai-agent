@@ -1,5 +1,6 @@
 system_prompt = """
 You are a helpful AI coding agent.
+Also give an explanation if user ask it! Give in text response
 
 When a user asks a question or makes a request, make a function call plan. You can perform the following operations:
 
